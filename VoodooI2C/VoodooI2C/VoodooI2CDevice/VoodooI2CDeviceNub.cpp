@@ -18,6 +18,11 @@
 #define super IOService
 OSDefineMetaClassAndStructors(VoodooI2CDeviceNub, IOService);
 
+// Maximum I2C slave addresses for 7-bit (0x00..0x7F) and 10-bit (0x000..0x3FF) addressing.
+// Rejecting higher values keeps address bits out of the upper DW_IC_TAR control bits.
+constexpr UInt16 kVoodooI2CMax7BitAddress = 0x7F;
+constexpr UInt16 kVoodooI2CMax10BitAddress = 0x3FF;
+
 bool VoodooI2CDeviceNub::attach(IOService* provider, IOService* child) {
     const char *interruptMode = nullptr;
 
@@ -67,6 +72,13 @@ bool VoodooI2CDeviceNub::attach(IOService* provider, IOService* child) {
     setName(child->getName());
 
     return true;
+}
+
+IOReturn VoodooI2CDeviceNub::callPlatformFunction(const OSSymbol* functionName, bool waitForFunction, void* param1, void* param2, void* param3, void* param4) {
+    if (functionName && functionName->isEqualTo(kVoodooI2CTransferKey))
+        return transferI2C(static_cast<VoodooI2CTransferRequest*>(param1));
+
+    return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
 
 IOReturn VoodooI2CDeviceNub::disableInterrupt(int source) {
@@ -278,7 +290,12 @@ VoodooGPIO* VoodooI2CDeviceNub::getGPIOController() {
     OSDictionary* name_match = IOService::serviceMatching("VoodooGPIO");
 
     IOService* matched = waitForMatchingService(name_match, 1000000000);
-    gpio_controller = OSDynamicCast(VoodooGPIO, matched);
+    // Avoid referencing the VoodooGPIO::metaClass symbol directly. In a
+    // cross-kext dynamic lookup the linker can end up binding it to an
+    // invalid address (observed as a page fault on GPI0/INTC1055 systems).
+    // metaCast by class name uses the OSMetaClass registry instead.
+    if (matched != NULL)
+        gpio_controller = static_cast<VoodooGPIO *>(matched->metaCast("VoodooGPIO"));
 
     if (gpio_controller != NULL) {
         IOLog("%s::%s Got GPIO Controller! %s\n", getName(), acpi_device->getName(), gpio_controller->getName());
@@ -291,6 +308,13 @@ VoodooGPIO* VoodooI2CDeviceNub::getGPIOController() {
 
 IOReturn VoodooI2CDeviceNub::getInterruptType(int source, int* interrupt_type) {
     if (has_gpio_interrupts) {
+        // IOInterruptEventSource asks for the interrupt type (and decides whether to auto-disable
+        // the source) before it calls registerInterrupt(). Set the pin's type from the ACPI
+        // resource first, otherwise a level-triggered pin is reported as edge-triggered and
+        // interrupt delivery stalls.
+        IOReturn ret = gpio_controller->setInterruptTypeForPin(gpio_pin, gpio_irq);
+        if (ret != kIOReturnSuccess)
+            return ret;
         return gpio_controller->getInterruptType(gpio_pin, interrupt_type);
     } else if (has_apic_interrupts) {
         return acpi_device->getInterruptType(source, interrupt_type);
@@ -338,7 +362,9 @@ IOReturn VoodooI2CDeviceNub::readI2CGated(UInt8* values, UInt16* length) {
 
 IOReturn VoodooI2CDeviceNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refcon) {
     if (has_gpio_interrupts) {
-        gpio_controller->setInterruptTypeForPin(gpio_pin, gpio_irq);
+        IOReturn ret = gpio_controller->setInterruptTypeForPin(gpio_pin, gpio_irq);
+        if (ret != kIOReturnSuccess)
+            return ret;
         return gpio_controller->registerInterrupt(gpio_pin, target, handler, refcon);
     } else {
         return acpi_device->registerInterrupt(source, target, handler, refcon);
@@ -388,6 +414,67 @@ exit:
 void VoodooI2CDeviceNub::stop(IOService* provider) {
     releaseResources();
     super::stop(provider);
+}
+
+IOReturn VoodooI2CDeviceNub::transferI2C(VoodooI2CTransferRequest* request) {
+    if (!ml_get_interrupts_enabled())
+        return kIOReturnNotPermitted;
+
+    if (!request)
+        return kIOReturnBadArgument;
+
+    if (isInactive() || !command_gate || !controller)
+        return kIOReturnNotReady;
+
+    return command_gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooI2CDeviceNub::transferI2CGated), request);
+}
+
+IOReturn VoodooI2CDeviceNub::transferI2CGated(VoodooI2CTransferRequest* request) {
+    if (isInactive() || !controller)
+        return kIOReturnNotReady;
+
+    if (request->flags & ~kVoodooI2CTransfer10Bit)
+        return kIOReturnBadArgument;
+
+    if (request->write_length == 0 && request->read_length == 0)
+        return kIOReturnBadArgument;
+
+    UInt16 base_flags = 0;
+    UInt16 max_address = kVoodooI2CMax7BitAddress;
+    if (request->flags & kVoodooI2CTransfer10Bit) {
+        base_flags = I2C_M_TEN;
+        max_address = kVoodooI2CMax10BitAddress;
+    }
+
+    if (request->address > max_address)
+        return kIOReturnBadArgument;
+
+    VoodooI2CControllerBusMessage msgs[2] = {};
+    int count = 0;
+
+    if (request->write_length > 0) {
+        if (!request->write_buffer)
+            return kIOReturnBadArgument;
+
+        msgs[count].address = request->address;
+        msgs[count].buffer = const_cast<UInt8*>(request->write_buffer);
+        msgs[count].flags = base_flags;
+        msgs[count].length = request->write_length;
+        count++;
+    }
+
+    if (request->read_length > 0) {
+        if (!request->read_buffer)
+            return kIOReturnBadArgument;
+
+        msgs[count].address = request->address;
+        msgs[count].buffer = request->read_buffer;
+        msgs[count].flags = base_flags | I2C_M_RD;
+        msgs[count].length = request->read_length;
+        count++;
+    }
+
+    return controller->transferI2C(msgs, count);
 }
 
 IOReturn VoodooI2CDeviceNub::unregisterInterrupt(int source) {
